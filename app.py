@@ -4,7 +4,6 @@ import json
 import asyncio
 import logging
 import binascii
-import threading
 import warnings
 import base64
 import concurrent.futures
@@ -18,16 +17,14 @@ from flask import Flask, request, jsonify
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from google.protobuf.json_format import MessageToJson
-from google.protobuf.message import DecodeError
 from urllib3.exceptions import InsecureRequestWarning
-from datetime import datetime, timedelta
 
 warnings.simplefilter('ignore', InsecureRequestWarning)
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 
-TOKEN_REFRESH_INTERVAL_HOURS = 5
+app.json.sort_keys = False
 
 REGION_LANG = {
     "ME": "ar", "IND": "hi", "ID": "id", "VN": "vi", "TH": "th", 
@@ -37,18 +34,17 @@ REGION_LANG = {
 LOGIN_HEX_KEY = "32656534343831396539623435393838343531343130363762323831363231383734643064356437616639643866376530306331653534373135623764316533"
 LOGIN_KEY = bytes.fromhex(LOGIN_HEX_KEY)
 
+# --- IN-MEMORY TOKEN CACHE ---
+# Vercel-এর জন্য ফাইলে সেভ করার বদলে মেমোরিতে টোকেন সেভ করা হবে
+TOKEN_CACHE = {}
+
 def get_available_servers():
-    """ফোল্ডারে থাকা Accounts বা Token ফাইল থেকে সার্ভারের লিস্ট তৈরি করবে"""
     servers = set()
     for f in os.listdir('.'):
         if f.startswith('Accounts.') and f.endswith('.json'):
             parts = f.split('.')
             if len(parts) >= 3:
                 servers.add(parts[1].upper())
-        elif f.startswith('token_') and f.endswith('.json'):
-            parts = f.split('_')
-            if len(parts) >= 2:
-                servers.add(parts[1].replace('.json', '').upper())
     return list(servers)
 
 def get_accounts_file_by_server(server_name):
@@ -57,13 +53,6 @@ def get_accounts_file_by_server(server_name):
     elif server in {"BR", "US", "SAC", "NA"}: return "Accounts.br.json"
     elif server == "BD": return "Accounts.bd.json"
     else: return f"Accounts.{server.lower()}.json"
-
-def get_token_file_by_server(server_name):
-    server = server_name.upper()
-    if server == "IND": return "token_ind.json"
-    elif server in {"BR", "US", "SAC", "NA"}: return "token_br.json"
-    elif server == "BD": return "token_bd.json"
-    else: return f"token_{server.lower()}.json"
 
 def load_accounts_from_json(server_name):
     file_path = get_accounts_file_by_server(server_name)
@@ -75,24 +64,6 @@ def load_accounts_from_json(server_name):
             else: return []
     except Exception as e:
         return []
-
-def update_token_json(new_accounts_data, token_file):
-    try:
-        existing_data = []
-        if os.path.exists(token_file):
-            with open(token_file, "r", encoding="utf-8") as f:
-                try: existing_data = json.load(f)
-                except json.JSONDecodeError: existing_data = []
-        
-        uid_to_existing = {item["uid"]: item for item in existing_data}
-        for new_item in new_accounts_data: uid_to_existing[new_item["uid"]] = new_item
-        merged_data = list(uid_to_existing.values())
-        
-        if os.path.exists(token_file): os.rename(token_file, f"{token_file}.backup")
-        with open(token_file, "w", encoding="utf-8") as f: json.dump(merged_data, f, indent=2)
-        return True
-    except Exception as e:
-        return False
 
 def encrypt_login_payload(plain_text):
     plain_text = bytes.fromhex(plain_text)
@@ -154,59 +125,44 @@ def generate_token_locally(uid, password, region):
         return None
     except Exception as e: return None
 
-def refresh_all_tokens():
-    servers = get_available_servers()
+def generate_single_token_wrapper(acc, server_name):
+    uid = acc.get('uid')
+    password = acc.get('password')
+    if uid and password:
+        return generate_token_locally(uid, password, server_name)
+    return None
+
+def get_valid_tokens(server_name):
+    """Vercel-এর জন্য ডায়নামিক টোকেন ফেচার (৫ ঘণ্টার মেয়াদ)"""
+    global TOKEN_CACHE
+    current_time = time.time()
     
-    if not servers:
-        print("No Accounts.*.json files found to process.")
-        return
-
-    for server in servers:
-        accounts = load_accounts_from_json(server)
-        token_file = get_token_file_by_server(server)
-        
-        if not accounts:
-            continue
+    # যদি টোকেন আগে থেকেই ক্যাশে থাকে এবং মেয়াদ শেষ না হয়
+    if server_name in TOKEN_CACHE:
+        cache_data = TOKEN_CACHE[server_name]
+        if cache_data["tokens"] and current_time < cache_data["expiry"]:
+            return cache_data["tokens"]
             
-        total_accounts = len(accounts)
-        print(f"\nStarted processing tokens for server {server} ({total_accounts} accounts)...")
-        successful_accounts = []
-        
-        for index, acc in enumerate(accounts, start=1):
-            uid = acc.get('uid')
-            password = acc.get('password')
-            if not uid or not password:
-                continue
-                
-            result = generate_token_locally(uid, password, server)
+    # যদি না থাকে, তবে অন-দ্য-ফ্লাই টোকেন জেনারেট করবে (Parallel Processing)
+    accounts = load_accounts_from_json(server_name)
+    if not accounts: return []
+    
+    valid_tokens = []
+    # Vercel-এ যেন Timeout না হয়, তাই সব অ্যাকাউন্টের টোকেন একসাথে (Parallel) জেনারেট করা হচ্ছে
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(accounts) if len(accounts) > 0 else 1) as executor:
+        futures = [executor.submit(generate_single_token_wrapper, acc, server_name) for acc in accounts]
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
             if result:
-                successful_accounts.append(result)
-
-            print(f"[{server}] Tokens Generated: {len(successful_accounts)}/{total_accounts} (Last UID: {uid})", end="\r", flush=True)
-            time.sleep(0.5) 
-            
-        print() 
-        
-        if successful_accounts:
-            update_token_json(successful_accounts, token_file)
-            print(f"Completed! '{token_file}' updated successfully with {len(successful_accounts)} entries.")
-        else:
-            print(f"Failed to generate any tokens for {server}.")
-
-def scheduled_token_refresh():
-    while True:
-        refresh_all_tokens()
-        time.sleep(TOKEN_REFRESH_INTERVAL_HOURS * 3600)
-
-def start_background_scheduler():
-    scheduler_thread = threading.Thread(target=scheduled_token_refresh, daemon=True)
-    scheduler_thread.start()
-
-def load_tokens(server_name):
-    token_file = get_token_file_by_server(server_name)
-    try:
-        with open(token_file, "r", encoding="utf-8") as f: return json.load(f)
-    except Exception as e: return None
+                valid_tokens.append(result)
+                
+    if valid_tokens:
+        # ৫ ঘণ্টার জন্য (৫ * ৩৬০০ সেকেন্ড) ক্যাশ সেভ করে রাখা হলো
+        TOKEN_CACHE[server_name] = {
+            "tokens": valid_tokens,
+            "expiry": current_time + (5 * 3600)
+        }
+    return valid_tokens
 
 def encrypt_message(plaintext):
     try:
@@ -255,7 +211,8 @@ async def send_multiple_requests(uid, server_name, url):
     protobuf_message = create_protobuf_message(uid, region)
     if not protobuf_message: return None
     encrypted_uid = encrypt_message(protobuf_message)
-    tokens = load_tokens(server_name)
+    
+    tokens = get_valid_tokens(server_name)
     if not encrypted_uid or not tokens: return None
     
     tasks = []
@@ -288,9 +245,8 @@ def make_request(encrypt, server_name, token):
     except Exception: return None
 
 def check_single_server(uid, server_name):
-    """একটি নির্দিষ্ট সার্ভারে UID চেক করে ভ্যালিড কিনা তা যাচাই করে"""
     try:
-        tokens = load_tokens(server_name)
+        tokens = get_valid_tokens(server_name)
         if not tokens: return None
         token = tokens[0]['token']
         encrypted_uid = enc(uid)
@@ -307,7 +263,6 @@ def check_single_server(uid, server_name):
     return None
 
 def auto_detect_server(uid):
-    """সবগুলো সার্ভারে একসাথে রিকোয়েস্ট পাঠিয়ে ১ সেকেন্ডের মধ্যে সঠিক সার্ভার বের করবে"""
     servers = get_available_servers()
     if not servers:
         servers = ["BD", "IND", "BR", "SG"] 
@@ -322,7 +277,6 @@ def auto_detect_server(uid):
 
 @app.route('/', methods=['GET'])
 def home():
-
     auto_servers = get_available_servers()
     if not auto_servers:
         auto_servers = ["BD", "IND", "BR", "SG"]
@@ -350,11 +304,9 @@ def home():
         mimetype='application/json'
     )
 
-
 @app.route('/like', methods=['GET'])
 def handle_requests():
     uid = request.args.get("uid")
-
     server_name_manual = request.args.get("server_name", "").upper()
     
     if not uid:
@@ -369,7 +321,7 @@ def handle_requests():
             encrypted_uid = enc(uid)
         else:
             server_name = server_name_manual
-            tokens = load_tokens(server_name)
+            tokens = get_valid_tokens(server_name)
             if not tokens: raise Exception(f"Failed to load tokens for server {server_name}.")
             token = tokens[0]['token']
             encrypted_uid = enc(uid)
@@ -425,5 +377,5 @@ def handle_requests():
         return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
-    start_background_scheduler()
+    app.run(host='0.0.0.0', port=5000, debug=True)
     app.run(host='0.0.0.0', port=5000, debug=True, use_reloader=False, threaded=True)
